@@ -2,11 +2,11 @@
 
 #include <Wire.h>
 #include <WiFi.h>
-#include <PubSubClient.h>
+#include <Adafruit_MQTT.h>
+#include <Adafruit_MQTT_Client.h>
 #include <DHT.h>
 #include <LiquidCrystal_I2C.h>
 #include <ESP32Servo.h>
-#include <ArduinoJson.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -40,6 +40,10 @@ static constexpr const char* AIO_KEY = "YOUR_ADAFRUIT_IO_KEY";
 // =========================================================
 static constexpr const char* MQTT_HOST = "io.adafruit.com";
 static constexpr uint16_t MQTT_PORT = 1883;
+static constexpr uint16_t MQTT_KEEPALIVE_SEC = 60;
+static constexpr uint32_t WIFI_RETRY_MS = 5000;
+static constexpr uint32_t MQTT_RETRY_MS = 5000;
+static constexpr uint32_t MQTT_PING_MS = 30000;
 
 static constexpr const char* FEED_BOT_CONTROL = "bot-control";
 static constexpr const char* FEED_TEMP = "temp";
@@ -135,6 +139,12 @@ int tempScore(float tempC);
 int humScore(float humPct);
 int distScore(int distanceCm);
 void onMqttMessage(const char* topic, const uint8_t* payload, unsigned int length);
+void initMqttTransport();
+void ensureWifiConnected();
+bool ensureMqttConnected();
+void serviceMqttSubscriptions();
+void serviceMqttKeepAlive();
+void publishTelemetryIfDue();
 void taskMQTT(void* param);
 void taskSensors(void* param);
 void applyManualCommand(Command cmd);
@@ -369,83 +379,30 @@ class LcdDisplay {
 };
 
 // =========================================================
-// KHỐI 13: WRAPPER MQTT
-// - Bao gói WiFi + PubSubClient.
-// - Tự reconnect WiFi/MQTT và chuyển callback về hàm xử lý chung.
+// KHỐI 13: ADAFRUIT MQTT GỐC
+// - Dùng trực tiếp Adafruit_MQTT_Client thay cho wrapper tự viết.
+// - Các feed publish/subscribe được tạo theo chuẩn:
+//   AIO_USERNAME/feeds/<feed_name>
 // =========================================================
-class MqttClient {
- public:
-  using MessageHandler = void (*)(const char* topic, const uint8_t* payload, unsigned int length);
+static WiFiClient gAioTcpClient;
+static Adafruit_MQTT_Client* gMqtt = nullptr;
+static Adafruit_MQTT_Subscribe* gFeedControl = nullptr;
+static Adafruit_MQTT_Publish* gFeedTemp = nullptr;
+static Adafruit_MQTT_Publish* gFeedHum = nullptr;
+static Adafruit_MQTT_Publish* gFeedSafety = nullptr;
+static Adafruit_MQTT_Publish* gFeedState = nullptr;
 
-  MqttClient(const char* host, uint16_t port) : host_(host), port_(port), mqtt_(wifiClient_) {}
+static char gMqttClientId[48] = {0};
+static char gTopicControl[96] = {0};
+static char gTopicTemp[96] = {0};
+static char gTopicHum[96] = {0};
+static char gTopicSafety[96] = {0};
+static char gTopicState[96] = {0};
 
-  void begin() {
-    instance_ = this;
-    mqtt_.setServer(host_, port_);
-    mqtt_.setCallback(&MqttClient::trampolineCallback);
-  }
-
-  void setCredentials(const char* username, const char* key) {
-    username_ = username;
-    key_ = key;
-  }
-
-  void setWifi(const char* ssid, const char* pass) {
-    ssid_ = ssid;
-    pass_ = pass;
-  }
-
-  void setHandler(MessageHandler handler) { handler_ = handler; }
-
-  bool ensureConnected(const char* clientId) {
-    const uint32_t now = millis();
-    if (WiFi.status() != WL_CONNECTED) {
-      if (!ssid_ || !pass_) return false;
-      if (lastWifiBeginMs_ == 0 || (now - lastWifiBeginMs_) >= wifiRetryMs_) {
-        WiFi.mode(WIFI_STA);
-        WiFi.begin(ssid_, pass_);
-        lastWifiBeginMs_ = now;
-      }
-      return false;
-    }
-
-    if (mqtt_.connected()) return true;
-    if (!username_ || !key_) return false;
-    return mqtt_.connect(clientId, username_, key_);
-  }
-
-  void loop() { mqtt_.loop(); }
-
-  bool subscribe(const char* topic) { return mqtt_.subscribe(topic); }
-
-  bool publish(const char* topic, const char* payload, bool retained = false) {
-    return mqtt_.publish(topic, payload, retained);
-  }
-
- private:
-  static void trampolineCallback(char* topic, uint8_t* payload, unsigned int length) {
-    if (!instance_ || !instance_->handler_) return;
-    instance_->handler_(topic, payload, length);
-  }
-
-  const char* host_;
-  uint16_t port_;
-  const char* username_ = nullptr;
-  const char* key_ = nullptr;
-  const char* ssid_ = nullptr;
-  const char* pass_ = nullptr;
-
-  WiFiClient wifiClient_;
-  PubSubClient mqtt_;
-  MessageHandler handler_ = nullptr;
-
-  static MqttClient* instance_;
-
-  uint32_t lastWifiBeginMs_ = 0;
-  uint32_t wifiRetryMs_ = 5000;
-};
-
-MqttClient* MqttClient::instance_ = nullptr;
+static uint32_t gLastWifiBeginMs = 0;
+static uint32_t gLastMqttConnectMs = 0;
+static uint32_t gLastMqttPingMs = 0;
+static uint32_t gLastPublishMs = 0;
 
 // =========================================================
 // KHỐI 14: ĐỐI TƯỢNG PHẦN CỨNG/MẠNG TOÀN CỤC
@@ -457,7 +414,6 @@ static UltrasonicSRF05 sonar(PIN_SONAR_TRIG, PIN_SONAR_ECHO);
 static ServoScanner scanner(PIN_SERVO);
 static DhtSensor dht(PIN_DHT);
 static LcdDisplay lcd(LCD_I2C_ADDR, 16, 2);
-static MqttClient mqtt(MQTT_HOST, MQTT_PORT);
 
 // =========================================================
 // KHỐI 15: HÀM TIỆN ÍCH NỘI BỘ
@@ -484,6 +440,134 @@ int humScore(float humPct) {
 int distScore(int distanceCm) {
   if (distanceCm <= 0) return 0;
   return clampInt(distanceCm, 0, 100);
+}
+
+// Tạo client ID và toàn bộ feed theo đúng format của Adafruit IO.
+void initMqttTransport() {
+  if (gMqtt) return;
+
+  const uint64_t mac = ESP.getEfuseMac();
+  snprintf(gMqttClientId, sizeof(gMqttClientId), "esp32-4wd-%08X%08X", static_cast<uint32_t>(mac >> 32),
+           static_cast<uint32_t>(mac & 0xFFFFFFFFu));
+
+  snprintf(gTopicControl, sizeof(gTopicControl), "%s/feeds/%s", AIO_USERNAME, FEED_BOT_CONTROL);
+  snprintf(gTopicTemp, sizeof(gTopicTemp), "%s/feeds/%s", AIO_USERNAME, FEED_TEMP);
+  snprintf(gTopicHum, sizeof(gTopicHum), "%s/feeds/%s", AIO_USERNAME, FEED_HUM);
+  snprintf(gTopicSafety, sizeof(gTopicSafety), "%s/feeds/%s", AIO_USERNAME, FEED_SAFETY);
+  snprintf(gTopicState, sizeof(gTopicState), "%s/feeds/%s", AIO_USERNAME, FEED_STATE);
+
+  gMqtt = new Adafruit_MQTT_Client(&gAioTcpClient, MQTT_HOST, MQTT_PORT, gMqttClientId, AIO_USERNAME, AIO_KEY);
+  gMqtt->setKeepAliveInterval(MQTT_KEEPALIVE_SEC);
+
+  gFeedControl = new Adafruit_MQTT_Subscribe(gMqtt, gTopicControl);
+  gFeedTemp = new Adafruit_MQTT_Publish(gMqtt, gTopicTemp);
+  gFeedHum = new Adafruit_MQTT_Publish(gMqtt, gTopicHum);
+  gFeedSafety = new Adafruit_MQTT_Publish(gMqtt, gTopicSafety);
+  gFeedState = new Adafruit_MQTT_Publish(gMqtt, gTopicState);
+
+  gMqtt->subscribe(gFeedControl);
+}
+
+// Giữ WiFi ở trạng thái non-blocking: chỉ thử begin lại theo chu kỳ.
+void ensureWifiConnected() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  const uint32_t now = millis();
+  if (gLastWifiBeginMs == 0 || (now - gLastWifiBeginMs) >= WIFI_RETRY_MS) {
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    gLastWifiBeginMs = now;
+  }
+}
+
+// Dùng Adafruit MQTT connect() theo kiểu retry ngắn, không có delay loop dài.
+bool ensureMqttConnected() {
+  if (!gMqtt) return false;
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (gMqtt->connected()) return true;
+
+  const uint32_t now = millis();
+  if (gLastMqttConnectMs != 0 && (now - gLastMqttConnectMs) < MQTT_RETRY_MS) {
+    return false;
+  }
+
+  gLastMqttConnectMs = now;
+  const int8_t rc = gMqtt->connect();
+  if (rc == 0) {
+    gLastMqttPingMs = now;
+    return true;
+  }
+
+  Serial.print(F("MQTT connect failed: "));
+  Serial.println(gMqtt->connectErrorString(rc));
+  gMqtt->disconnect();
+  return false;
+}
+
+// Đọc toàn bộ message đang chờ từ feed điều khiển bằng readSubscription().
+void serviceMqttSubscriptions() {
+  if (!gMqtt || !gMqtt->connected() || !gFeedControl) return;
+
+  Adafruit_MQTT_Subscribe* subscription = nullptr;
+  while ((subscription = gMqtt->readSubscription(0))) {
+    if (subscription == gFeedControl) {
+      onMqttMessage(gFeedControl->topic, gFeedControl->lastread, gFeedControl->datalen);
+    }
+  }
+}
+
+// Ping định kỳ để giữ session MQTT sống, nếu fail thì để vòng sau reconnect.
+void serviceMqttKeepAlive() {
+  if (!gMqtt || !gMqtt->connected()) return;
+
+  const uint32_t now = millis();
+  if ((now - gLastMqttPingMs) < MQTT_PING_MS) return;
+
+  if (gMqtt->ping()) {
+    gLastMqttPingMs = now;
+  } else {
+    gMqtt->disconnect();
+  }
+}
+
+// Publish telemetry qua Adafruit_MQTT_Publish theo chu kỳ 5 giây.
+void publishTelemetryIfDue() {
+  if (!gMqtt || !gMqtt->connected()) return;
+
+  const uint32_t now = millis();
+  if ((now - gLastPublishMs) < 5000) return;
+
+  float tempC = NAN;
+  float humPct = NAN;
+  int distanceCm = 0;
+  int safetyIndex = 0;
+  char state[24] = {0};
+
+  withSharedLock([&](SharedData& sh) {
+    tempC = sh.tempC;
+    humPct = sh.humPct;
+    distanceCm = sh.distanceCm;
+    strlcpy(state, sh.state, sizeof(state));
+
+    const int s = static_cast<int>(floorf(
+        0.6f * distScore(distanceCm) + 0.3f * tempScore(tempC) + 0.1f * humScore(humPct)));
+    sh.safetyIndex = clampInt(s, 0, 100);
+    safetyIndex = sh.safetyIndex;
+  });
+
+  if (!isnan(tempC) && gFeedTemp) {
+    gFeedTemp->publish(static_cast<double>(tempC), 1);
+  }
+  if (!isnan(humPct) && gFeedHum) {
+    gFeedHum->publish(static_cast<double>(humPct), 1);
+  }
+  if (gFeedSafety) {
+    gFeedSafety->publish(static_cast<int32_t>(safetyIndex));
+  }
+  if (gFeedState) {
+    gFeedState->publish(state);
+  }
+
+  gLastPublishMs = now;
 }
 
 // =========================================================
@@ -573,79 +657,21 @@ void onMqttMessage(const char* /*topic*/, const uint8_t* payload, unsigned int l
 
 // =========================================================
 // KHỐI 17: TASK MQTT (CORE 0)
-// - Đảm bảo kết nối WiFi/MQTT
-// - Subscribe feed bot-control
-// - Publish temp/hum/safetyindex/state mỗi 5 giây
+// - Dùng Adafruit_MQTT_Client trên task riêng
+// - Non-blocking reconnect cho WiFi/MQTT
+// - readSubscription() để nhận lệnh
+// - feed.publish(...) để đẩy telemetry lên Adafruit IO
 // =========================================================
 void taskMQTT(void* /*param*/) {
-  mqtt.begin();
-  mqtt.setWifi(WIFI_SSID, WIFI_PASS);
-  mqtt.setCredentials(AIO_USERNAME, AIO_KEY);
-  mqtt.setHandler(&onMqttMessage);
-
-  char clientId[48];
-  const uint64_t mac = ESP.getEfuseMac();
-  snprintf(clientId, sizeof(clientId), "esp32-4wd-%08X%08X", static_cast<uint32_t>(mac >> 32),
-           static_cast<uint32_t>(mac & 0xFFFFFFFFu));
-
-  char topicControl[96];
-  char topicTemp[96];
-  char topicHum[96];
-  char topicSafety[96];
-  char topicState[96];
-
-  snprintf(topicControl, sizeof(topicControl), "%s/feeds/%s", AIO_USERNAME, FEED_BOT_CONTROL);
-  snprintf(topicTemp, sizeof(topicTemp), "%s/feeds/%s", AIO_USERNAME, FEED_TEMP);
-  snprintf(topicHum, sizeof(topicHum), "%s/feeds/%s", AIO_USERNAME, FEED_HUM);
-  snprintf(topicSafety, sizeof(topicSafety), "%s/feeds/%s", AIO_USERNAME, FEED_SAFETY);
-  snprintf(topicState, sizeof(topicState), "%s/feeds/%s", AIO_USERNAME, FEED_STATE);
-
-  uint32_t lastPublishMs = 0;
-  bool subscribed = false;
+  initMqttTransport();
 
   for (;;) {
-    const bool connected = mqtt.ensureConnected(clientId);
-    if (connected) {
-      if (!subscribed) subscribed = mqtt.subscribe(topicControl);
-      mqtt.loop();
+    ensureWifiConnected();
 
-      const uint32_t now = millis();
-      if (now - lastPublishMs >= 5000) {
-        float tempC = NAN;
-        float humPct = NAN;
-        int distanceCm = 0;
-        int safetyIndex = 0;
-        char state[24] = {0};
-
-        withSharedLock([&](SharedData& sh) {
-          tempC = sh.tempC;
-          humPct = sh.humPct;
-          distanceCm = sh.distanceCm;
-          strlcpy(state, sh.state, sizeof(state));
-
-          const int s = static_cast<int>(floorf(
-              0.6f * distScore(distanceCm) + 0.3f * tempScore(tempC) + 0.1f * humScore(humPct)));
-          sh.safetyIndex = clampInt(s, 0, 100);
-          safetyIndex = sh.safetyIndex;
-        });
-
-        char buf[32];
-        if (!isnan(tempC)) {
-          snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(tempC));
-          mqtt.publish(topicTemp, buf);
-        }
-        if (!isnan(humPct)) {
-          snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(humPct));
-          mqtt.publish(topicHum, buf);
-        }
-        snprintf(buf, sizeof(buf), "%d", safetyIndex);
-        mqtt.publish(topicSafety, buf);
-        mqtt.publish(topicState, state);
-
-        lastPublishMs = now;
-      }
-    } else {
-      subscribed = false;
+    if (ensureMqttConnected()) {
+      serviceMqttSubscriptions();
+      publishTelemetryIfDue();
+      serviceMqttKeepAlive();
     }
 
     vTaskDelay(pdMS_TO_TICKS(20));
